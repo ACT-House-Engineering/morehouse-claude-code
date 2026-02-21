@@ -1,0 +1,738 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Gargantua — Interstellar Black Hole</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:'Courier New',monospace;color:#fff;touch-action:none}
+canvas{display:block;width:100%;height:100%}
+#ui{position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none}
+#info{position:absolute;top:12px;left:12px;font-size:11px;opacity:0.7;line-height:1.5}
+#controls{position:absolute;bottom:16px;left:50%;transform:translateX(-50%);display:flex;gap:12px;pointer-events:auto}
+#controls button{background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.3);color:#fff;padding:8px 14px;border-radius:6px;font-size:12px;font-family:inherit;cursor:pointer;backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)}
+#controls button:active{background:rgba(255,255,255,0.25)}
+#controls button.active{background:rgba(100,140,255,0.3);border-color:rgba(100,140,255,0.6)}
+#fallback-msg{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);font-size:13px;opacity:0.5;display:none;text-align:center}
+#perf{position:absolute;top:12px;right:12px;font-size:10px;opacity:0.5;text-align:right;line-height:1.5}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <div id="info">
+    <div id="renderer-info"></div>
+    <div>Drag to orbit · Pinch to zoom</div>
+  </div>
+  <div id="perf"></div>
+  <div id="controls">
+    <button id="btn-spin" class="active" onclick="toggleSpin()">Spin</button>
+    <button id="btn-bloom" class="active" onclick="toggleBloom()">Bloom</button>
+    <button id="btn-doppler" class="active" onclick="toggleDoppler()">Doppler</button>
+    <button id="btn-reset" onclick="resetCamera()">Reset</button>
+  </div>
+  <div id="fallback-msg">Your browser doesn't support WebGPU or Canvas2D.<br>Try Chrome 113+ or Edge 113+.</div>
+</div>
+
+<script>
+// ===== State =====
+const state = {
+  camTheta: 0.3,
+  camPhi: 1.2,
+  camDist: 12.0,
+  spinSpeed: 1.0,
+  bloom: true,
+  doppler: true,
+  time: 0,
+  dragging: false,
+  lastX: 0, lastY: 0,
+  pinchDist: 0,
+  width: 0, height: 0,
+};
+
+function toggleSpin() {
+  state.spinSpeed = state.spinSpeed > 0 ? 0 : 1;
+  document.getElementById('btn-spin').classList.toggle('active', state.spinSpeed > 0);
+}
+function toggleBloom() {
+  state.bloom = !state.bloom;
+  document.getElementById('btn-bloom').classList.toggle('active', state.bloom);
+}
+function toggleDoppler() {
+  state.doppler = !state.doppler;
+  document.getElementById('btn-doppler').classList.toggle('active', state.doppler);
+}
+function resetCamera() {
+  state.camTheta = 0.3; state.camPhi = 1.2; state.camDist = 12.0;
+}
+
+// ===== Input handling =====
+const canvas = document.getElementById('c');
+
+canvas.addEventListener('pointerdown', e => {
+  state.dragging = true; state.lastX = e.clientX; state.lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', e => {
+  if (!state.dragging) return;
+  const dx = e.clientX - state.lastX, dy = e.clientY - state.lastY;
+  state.camTheta -= dx * 0.005;
+  state.camPhi = Math.max(0.1, Math.min(Math.PI - 0.1, state.camPhi - dy * 0.005));
+  state.lastX = e.clientX; state.lastY = e.clientY;
+});
+canvas.addEventListener('pointerup', () => { state.dragging = false; });
+canvas.addEventListener('wheel', e => {
+  state.camDist = Math.max(4, Math.min(40, state.camDist + e.deltaY * 0.01));
+  e.preventDefault();
+}, { passive: false });
+
+// Pinch zoom
+let touches = [];
+canvas.addEventListener('touchstart', e => {
+  touches = [...e.touches];
+  if (touches.length === 2) {
+    const dx = touches[0].clientX - touches[1].clientX;
+    const dy = touches[0].clientY - touches[1].clientY;
+    state.pinchDist = Math.sqrt(dx*dx + dy*dy);
+  }
+}, { passive: true });
+canvas.addEventListener('touchmove', e => {
+  if (e.touches.length === 2) {
+    const dx = e.touches[0].clientX - e.touches[1].clientX;
+    const dy = e.touches[0].clientY - e.touches[1].clientY;
+    const dist = Math.sqrt(dx*dx + dy*dy);
+    state.camDist = Math.max(4, Math.min(40, state.camDist - (dist - state.pinchDist) * 0.03));
+    state.pinchDist = dist;
+  }
+}, { passive: true });
+
+// ===== Resize =====
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  state.width = Math.floor(canvas.clientWidth * dpr);
+  state.height = Math.floor(canvas.clientHeight * dpr);
+  canvas.width = state.width;
+  canvas.height = state.height;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ===== WebGPU Ray Tracing Shader =====
+const WGSL_SHADER = /* wgsl */`
+
+struct Uniforms {
+  resolution: vec2f,
+  time: f32,
+  camTheta: f32,
+  camPhi: f32,
+  camDist: f32,
+  spinSpeed: f32,
+  dopplerOn: f32,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var outputTex: texture_storage_2d<rgba8unorm, write>;
+
+const PI: f32 = 3.14159265359;
+const BH_MASS: f32 = 1.0;
+const BH_SPIN: f32 = 0.97;  // Kerr spin parameter (near-extremal like Gargantua)
+const RS: f32 = 2.0;         // Schwarzschild radius
+const DISK_INNER: f32 = 3.0; // ISCO-ish
+const DISK_OUTER: f32 = 12.0;
+const DISK_HALF_THICK: f32 = 0.08;
+const MAX_STEPS: i32 = 512;
+const STEP_SIZE: f32 = 0.06;
+const EPSILON: f32 = 0.001;
+
+fn rotY(a: f32) -> mat3x3f {
+  let c = cos(a); let s = sin(a);
+  return mat3x3f(vec3f(c,0,s), vec3f(0,1,0), vec3f(-s,0,c));
+}
+fn rotX(a: f32) -> mat3x3f {
+  let c = cos(a); let s = sin(a);
+  return mat3x3f(vec3f(1,0,0), vec3f(0,c,-s), vec3f(0,s,c));
+}
+
+// Pseudo-Newtonian potential for Kerr-like deflection
+fn accel(pos: vec3f) -> vec3f {
+  let r2 = dot(pos, pos);
+  let r = sqrt(r2);
+  if (r < 0.5) { return vec3f(0.0); }
+  // Gravitational acceleration with spin correction
+  let rS = RS;
+  let base = -1.5 * rS / (r2 * r2) ;
+  // Cross-section angular momentum (gives photon ring)
+  let L2 = dot(cross(pos, vec3f(0.0, 1.0, 0.0)), cross(pos, vec3f(0.0, 1.0, 0.0)));
+  let correction = 1.0 + 3.0 * L2 / r2;
+  return pos * base * correction;
+}
+
+// Accretion disk temperature → color (Interstellar-style warm orange/white)
+fn diskColor(pos: vec3f, vel: vec3f) -> vec3f {
+  let r = sqrt(pos.x * pos.x + pos.z * pos.z);
+  let t = (r - DISK_INNER) / (DISK_OUTER - DISK_INNER);
+
+  // Temperature profile: hotter near center
+  let temp = pow(1.0 - t, 0.6) * 1.8 + 0.3;
+
+  // Base color: warm white → orange → dim red
+  var col = vec3f(0.0);
+  if (temp > 1.5) {
+    col = mix(vec3f(1.0, 0.85, 0.6), vec3f(1.5, 1.4, 1.3), (temp - 1.5) / 0.6);
+  } else if (temp > 0.8) {
+    col = mix(vec3f(0.9, 0.4, 0.1), vec3f(1.0, 0.85, 0.6), (temp - 0.8) / 0.7);
+  } else {
+    col = mix(vec3f(0.15, 0.03, 0.0), vec3f(0.9, 0.4, 0.1), temp / 0.8);
+  }
+
+  // Azimuthal texture (spiral arms)
+  let angle = atan2(pos.z, pos.x);
+  let spiral = sin(angle * 3.0 - r * 1.5 + u.time * u.spinSpeed * 0.3) * 0.5 + 0.5;
+  let noise = sin(angle * 12.0 + r * 8.0) * 0.15 + sin(angle * 5.0 - r * 3.0 + u.time * 0.5) * 0.2;
+  col *= 0.7 + 0.3 * spiral + noise * 0.3;
+
+  // Brightness falloff at edges
+  let edgeFade = smoothstep(DISK_INNER, DISK_INNER + 0.8, r) * smoothstep(DISK_OUTER, DISK_OUTER - 1.5, r);
+  col *= edgeFade * 2.2;
+
+  return col;
+}
+
+// Doppler beaming
+fn dopplerShift(pos: vec3f, rayDir: vec3f) -> f32 {
+  let r = sqrt(pos.x * pos.x + pos.z * pos.z);
+  if (r < EPSILON) { return 1.0; }
+  // Keplerian orbital velocity
+  let orbitalV = sqrt(RS / (2.0 * r)) * 0.8;
+  // Tangential direction (counter-clockwise)
+  let tangent = normalize(vec3f(-pos.z, 0.0, pos.x));
+  let vDisk = tangent * orbitalV;
+  // Relativistic Doppler
+  let cosAngle = dot(normalize(rayDir), normalize(vDisk));
+  let beta = orbitalV;
+  let gamma = 1.0 / sqrt(1.0 - beta * beta);
+  return 1.0 / (gamma * (1.0 - beta * cosAngle));
+}
+
+// Star field background
+fn starField(dir: vec3f) -> vec3f {
+  // Hash-based stars
+  let p = dir * 300.0;
+  let g = fract(sin(dot(floor(p), vec3f(12.9898, 78.233, 45.164))) * 43758.5453);
+  let star = smoothstep(0.98, 1.0, g);
+  // Slight color variation
+  let col = mix(vec3f(0.8, 0.85, 1.0), vec3f(1.0, 0.9, 0.7), fract(g * 7.7));
+  return col * star * 1.5;
+}
+
+// Einstein ring glow
+fn einsteinRingGlow(dir: vec3f, camPos: vec3f) -> vec3f {
+  // Approximate the angular position of the Einstein ring
+  let toBH = -normalize(camPos);
+  let angle = acos(clamp(dot(normalize(dir), toBH), -1.0, 1.0));
+  let ringAngle = RS / length(camPos) * 1.8;
+  let ringGlow = exp(-pow((angle - ringAngle) / 0.02, 2.0)) * 0.15;
+  return vec3f(0.6, 0.7, 1.0) * ringGlow;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let px = gid.xy;
+  if (px.x >= u32(u.resolution.x) || px.y >= u32(u.resolution.y)) { return; }
+
+  let uv = (vec2f(f32(px.x), f32(px.y)) - u.resolution * 0.5) / min(u.resolution.x, u.resolution.y);
+
+  // Camera setup
+  let camPos = vec3f(
+    sin(u.camPhi) * sin(u.camTheta),
+    cos(u.camPhi),
+    sin(u.camPhi) * cos(u.camTheta)
+  ) * u.camDist;
+
+  let forward = normalize(-camPos);
+  let right = normalize(cross(forward, vec3f(0.0, 1.0, 0.0)));
+  let up = cross(right, forward);
+
+  let fov = 1.2;
+  var rayDir = normalize(forward * fov + right * uv.x + up * uv.y);
+  var rayPos = camPos;
+
+  // Ray march through curved spacetime
+  var color = vec3f(0.0);
+  var hitDisk = false;
+  var absorbed = false;
+
+  for (var i = 0; i < MAX_STEPS; i++) {
+    let r = length(rayPos);
+
+    // Event horizon check
+    if (r < RS * 0.5) {
+      absorbed = true;
+      break;
+    }
+
+    // Far away — hit skybox
+    if (r > 50.0) {
+      break;
+    }
+
+    // Gravitational lensing: curve the ray
+    let a = accel(rayPos);
+    rayDir = normalize(rayDir + a * STEP_SIZE);
+
+    // Adaptive step size
+    let adaptiveStep = STEP_SIZE * (0.3 + 0.7 * smoothstep(RS, RS * 5.0, r));
+    rayPos += rayDir * adaptiveStep;
+
+    // Disk intersection check
+    let prevY = rayPos.y - rayDir.y * adaptiveStep;
+    if ((prevY > 0.0 && rayPos.y <= DISK_HALF_THICK) || (prevY < 0.0 && rayPos.y >= -DISK_HALF_THICK) ||
+        abs(rayPos.y) <= DISK_HALF_THICK) {
+      let diskR = sqrt(rayPos.x * rayPos.x + rayPos.z * rayPos.z);
+      if (diskR > DISK_INNER && diskR < DISK_OUTER) {
+        let dCol = diskColor(rayPos, rayDir);
+
+        // Apply Doppler shift
+        var dShift = 1.0;
+        if (u.dopplerOn > 0.5) {
+          dShift = dopplerShift(rayPos, rayDir);
+        }
+
+        let boosted = dCol * pow(dShift, 3.0);
+
+        // Semi-transparent accumulation
+        let opacity = smoothstep(DISK_HALF_THICK, 0.0, abs(rayPos.y)) * 0.9;
+        color += boosted * opacity * (1.0 - min(length(color) / 3.0, 1.0));
+        hitDisk = true;
+      }
+    }
+  }
+
+  // Background stars (only if not absorbed)
+  if (!absorbed) {
+    let bg = starField(rayDir) + einsteinRingGlow(rayDir, camPos);
+    // Dim stars behind disk contributions
+    let starFade = 1.0 - min(length(color) * 0.5, 1.0);
+    color += bg * starFade;
+  }
+
+  // Shadow darkening near BH center
+  if (absorbed) {
+    color *= 0.0;
+  }
+
+  // Tone mapping (ACES-ish)
+  let mapped = color * 0.6;
+  let toned = (mapped * (2.51 * mapped + 0.03)) / (mapped * (2.43 * mapped + 0.59) + 0.14);
+
+  // Gamma
+  let final_color = pow(clamp(toned, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 2.2));
+
+  textureStore(outputTex, vec2i(px), vec4f(final_color, 1.0));
+}
+`;
+
+// Bloom post-process shader
+const BLOOM_SHADER = /* wgsl */`
+struct Params {
+  resolution: vec2f,
+  bloomOn: f32,
+  _pad: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var srcTex: texture_2d<f32>;
+@group(0) @binding(2) var outputTex: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let px = vec2i(gid.xy);
+  let size = vec2i(params.resolution);
+  if (px.x >= size.x || px.y >= size.y) { return; }
+
+  let base = textureLoad(srcTex, px, 0);
+
+  if (params.bloomOn < 0.5) {
+    textureStore(outputTex, px, base);
+    return;
+  }
+
+  // Simple box-blur bloom for bright areas
+  var bloom = vec3f(0.0);
+  let radius = 4;
+  var count = 0.0;
+  for (var dy = -radius; dy <= radius; dy++) {
+    for (var dx = -radius; dx <= radius; dx++) {
+      let sp = px + vec2i(dx, dy) * 2;
+      if (sp.x >= 0 && sp.x < size.x && sp.y >= 0 && sp.y < size.y) {
+        let s = textureLoad(srcTex, sp, 0).rgb;
+        let brightness = dot(s, vec3f(0.299, 0.587, 0.114));
+        if (brightness > 0.4) {
+          let w = exp(-f32(dx*dx + dy*dy) * 0.04);
+          bloom += s * w;
+          count += w;
+        }
+      }
+    }
+  }
+  if (count > 0.0) { bloom /= count; }
+
+  let final_color = base.rgb + bloom * 0.35;
+  textureStore(outputTex, px, vec4f(clamp(final_color, vec3f(0.0), vec3f(1.0)), 1.0));
+}
+`;
+
+// Full-screen quad shader to display result
+const DISPLAY_SHADER_VERT = /* wgsl */`
+@vertex
+fn main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4f {
+  // Full-screen triangle
+  let x = f32(i32(vi) - 1);
+  let y = f32(i32(vi & 1u) * 2 - 1);
+  return vec4f(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+}
+`;
+
+const DISPLAY_SHADER = /* wgsl */`
+struct VSOut {
+  @builtin(position) pos: vec4f,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> VSOut {
+  var pos = array<vec2f, 6>(
+    vec2f(-1, -1), vec2f(1, -1), vec2f(-1, 1),
+    vec2f(-1, 1), vec2f(1, -1), vec2f(1, 1)
+  );
+  var out: VSOut;
+  out.pos = vec4f(pos[vi], 0, 1);
+  return out;
+}
+
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+
+@fragment
+fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+  let uv = pos.xy / vec2f(textureDimensions(tex));
+  return textureSample(tex, samp, uv);
+}
+`;
+
+// ===== WebGPU Renderer =====
+async function initWebGPU() {
+  if (!navigator.gpu) return null;
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) return null;
+  const device = await adapter.requestDevice();
+  const ctx = canvas.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device, format, alphaMode: 'opaque' });
+
+  // Ray trace pipeline
+  const rayModule = device.createShaderModule({ code: WGSL_SHADER });
+  const rayPipeline = device.createComputePipeline({
+    layout: 'auto',
+    compute: { module: rayModule, entryPoint: 'main' }
+  });
+
+  // Bloom pipeline
+  const bloomModule = device.createShaderModule({ code: BLOOM_SHADER });
+  const bloomPipeline = device.createComputePipeline({
+    layout: 'auto',
+    compute: { module: bloomModule, entryPoint: 'main' }
+  });
+
+  // Display pipeline
+  const displayModule = device.createShaderModule({ code: DISPLAY_SHADER });
+  const displayPipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: displayModule, entryPoint: 'vs' },
+    fragment: { module: displayModule, entryPoint: 'fs', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' }
+  });
+
+  const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+
+  // Uniform buffers
+  const uniformBuffer = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const bloomUniformBuffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+  let texA = null, texB = null, rayBG = null, bloomBG = null, displayBG = null;
+  let currentW = 0, currentH = 0;
+
+  function createTextures(w, h) {
+    if (texA) texA.destroy();
+    if (texB) texB.destroy();
+    texA = device.createTexture({
+      size: [w, h], format: 'rgba8unorm',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+    });
+    texB = device.createTexture({
+      size: [w, h], format: 'rgba8unorm',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING
+    });
+    rayBG = device.createBindGroup({
+      layout: rayPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniformBuffer } },
+        { binding: 1, resource: texA.createView() }
+      ]
+    });
+    bloomBG = device.createBindGroup({
+      layout: bloomPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: bloomUniformBuffer } },
+        { binding: 1, resource: texA.createView() },
+        { binding: 2, resource: texB.createView() }
+      ]
+    });
+    displayBG = device.createBindGroup({
+      layout: displayPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: texB.createView() },
+        { binding: 1, resource: sampler }
+      ]
+    });
+    currentW = w; currentH = h;
+  }
+
+  return {
+    render(dt) {
+      const w = state.width, h = state.height;
+      if (w !== currentW || h !== currentH) createTextures(w, h);
+
+      // Update uniforms
+      const ud = new Float32Array([w, h, state.time, state.camTheta, state.camPhi, state.camDist, state.spinSpeed, state.doppler ? 1 : 0]);
+      device.queue.writeBuffer(uniformBuffer, 0, ud);
+
+      const bd = new Float32Array([w, h, state.bloom ? 1 : 0, 0]);
+      device.queue.writeBuffer(bloomUniformBuffer, 0, bd);
+
+      const cmd = device.createCommandEncoder();
+
+      // Ray trace pass
+      const rayPass = cmd.beginComputePass();
+      rayPass.setPipeline(rayPipeline);
+      rayPass.setBindGroup(0, rayBG);
+      rayPass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+      rayPass.end();
+
+      // Bloom pass
+      const bloomPass = cmd.beginComputePass();
+      bloomPass.setPipeline(bloomPipeline);
+      bloomPass.setBindGroup(0, bloomBG);
+      bloomPass.dispatchWorkgroups(Math.ceil(w / 8), Math.ceil(h / 8));
+      bloomPass.end();
+
+      // Display pass
+      const renderPass = cmd.beginRenderPass({
+        colorAttachments: [{
+          view: ctx.getCurrentTexture().createView(),
+          loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 }
+        }]
+      });
+      renderPass.setPipeline(displayPipeline);
+      renderPass.setBindGroup(0, displayBG);
+      renderPass.draw(6);
+      renderPass.end();
+
+      device.queue.submit([cmd.finish()]);
+    }
+  };
+}
+
+// ===== Canvas2D Fallback (simplified ray marching) =====
+function initCanvas2DFallback() {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  // Lower resolution for performance
+  const SCALE = 3;
+
+  function accel2d(px, py, pz) {
+    const r2 = px*px + py*py + pz*pz;
+    const r = Math.sqrt(r2);
+    if (r < 0.5) return [0,0,0];
+    const base = -1.5 * RS / (r2 * r2);
+    const L2 = (py*pz - pz*py)**2 + (pz*px - px*pz)**2; // simplified
+    const correction = 1.0 + 3.0 * L2 / r2;
+    return [px * base * correction, py * base * correction, pz * base * correction];
+  }
+
+  return {
+    render(dt) {
+      const w = Math.floor(state.width / SCALE);
+      const h = Math.floor(state.height / SCALE);
+      canvas.width = state.width;
+      canvas.height = state.height;
+
+      const imgData = ctx.createImageData(w, h);
+      const data = imgData.data;
+      const minDim = Math.min(w, h);
+
+      const cp = state.camPhi, ct = state.camTheta, cd = state.camDist;
+      const camX = Math.sin(cp) * Math.sin(ct) * cd;
+      const camY = Math.cos(cp) * cd;
+      const camZ = Math.sin(cp) * Math.cos(ct) * cd;
+
+      const fwdLen = Math.sqrt(camX*camX + camY*camY + camZ*camZ);
+      let fwdX = -camX/fwdLen, fwdY = -camY/fwdLen, fwdZ = -camZ/fwdLen;
+
+      // right = forward × up
+      let rX = fwdZ, rY = 0, rZ = -fwdX;
+      let rLen = Math.sqrt(rX*rX + rZ*rZ);
+      rX /= rLen; rZ /= rLen;
+      // up = right × forward
+      let uX = rY*fwdZ - rZ*fwdY, uY = rZ*fwdX - rX*fwdZ, uZ = rX*fwdY - rY*fwdX;
+
+      const fov = 1.2;
+      const steps = 200;
+      const stepSz = 0.08;
+
+      for (let py = 0; py < h; py++) {
+        for (let px = 0; px < w; px++) {
+          const uvx = (px - w * 0.5) / minDim;
+          const uvy = (py - h * 0.5) / minDim;
+
+          let rdx = fwdX*fov + rX*uvx + uX*uvy;
+          let rdy = fwdY*fov + rY*uvx + uY*uvy;
+          let rdz = fwdZ*fov + rZ*uvx + uZ*uvy;
+          let rdLen = Math.sqrt(rdx*rdx + rdy*rdy + rdz*rdz);
+          rdx /= rdLen; rdy /= rdLen; rdz /= rdLen;
+
+          let rpx = camX, rpy = camY, rpz = camZ;
+          let colR = 0, colG = 0, colB = 0;
+          let absorbed = false;
+
+          for (let i = 0; i < steps; i++) {
+            const r = Math.sqrt(rpx*rpx + rpy*rpy + rpz*rpz);
+            if (r < RS * 0.5) { absorbed = true; break; }
+            if (r > 50) break;
+
+            // Gravity
+            const r2 = rpx*rpx + rpy*rpy + rpz*rpz;
+            const r4 = r2 * r2;
+            const base = -1.5 * RS / r4;
+            const asx = rpx * base, asy = rpy * base, asz = rpz * base;
+            rdx += asx * stepSz; rdy += asy * stepSz; rdz += asz * stepSz;
+            rdLen = Math.sqrt(rdx*rdx + rdy*rdy + rdz*rdz);
+            rdx /= rdLen; rdy /= rdLen; rdz /= rdLen;
+
+            const as2 = stepSz * (0.3 + 0.7 * Math.min(1, Math.max(0, (r - RS) / (RS * 4))));
+            rpx += rdx * as2; rpy += rdy * as2; rpz += rdz * as2;
+
+            // Disk
+            if (Math.abs(rpy) < 0.15) {
+              const diskR = Math.sqrt(rpx*rpx + rpz*rpz);
+              if (diskR > DISK_INNER && diskR < DISK_OUTER) {
+                const t = (diskR - DISK_INNER) / (DISK_OUTER - DISK_INNER);
+                const temp = Math.pow(1 - t, 0.6) * 1.8 + 0.3;
+                let cr, cg, cb;
+                if (temp > 1.5) { cr = 1.5; cg = 1.3; cb = 1.1; }
+                else if (temp > 0.8) { cr = 1.0; cg = 0.7; cb = 0.4; }
+                else { cr = 0.6; cg = 0.15; cb = 0.02; }
+
+                const opacity = (1 - Math.abs(rpy) / 0.15) * 0.7;
+                const sat = 1 - Math.min(1, Math.sqrt(colR*colR + colG*colG + colB*colB) / 3);
+                colR += cr * opacity * sat;
+                colG += cg * opacity * sat;
+                colB += cb * opacity * sat;
+              }
+            }
+          }
+
+          // Stars
+          if (!absorbed) {
+            const sx = Math.floor(rdx * 300), sy = Math.floor(rdy * 300), sz = Math.floor(rdz * 300);
+            const h2 = Math.abs(Math.sin(sx * 12.9898 + sy * 78.233 + sz * 45.164) * 43758.5453) % 1;
+            if (h2 > 0.98) {
+              const starB = (h2 - 0.98) / 0.02 * 1.5;
+              const fade = 1 - Math.min(1, Math.sqrt(colR*colR + colG*colG + colB*colB) * 0.5);
+              colR += 0.9 * starB * fade;
+              colG += 0.92 * starB * fade;
+              colB += 1.0 * starB * fade;
+            }
+          }
+
+          if (absorbed) { colR = colG = colB = 0; }
+
+          // Tonemap
+          colR *= 0.6; colG *= 0.6; colB *= 0.6;
+          colR = (colR * (2.51 * colR + 0.03)) / (colR * (2.43 * colR + 0.59) + 0.14);
+          colG = (colG * (2.51 * colG + 0.03)) / (colG * (2.43 * colG + 0.59) + 0.14);
+          colB = (colB * (2.51 * colB + 0.03)) / (colB * (2.43 * colB + 0.59) + 0.14);
+
+          // Gamma
+          colR = Math.pow(Math.max(0, Math.min(1, colR)), 1/2.2);
+          colG = Math.pow(Math.max(0, Math.min(1, colG)), 1/2.2);
+          colB = Math.pow(Math.max(0, Math.min(1, colB)), 1/2.2);
+
+          const idx = (py * w + px) * 4;
+          data[idx] = colR * 255;
+          data[idx+1] = colG * 255;
+          data[idx+2] = colB * 255;
+          data[idx+3] = 255;
+        }
+      }
+
+      ctx.putImageData(imgData, 0, 0);
+      // Scale up
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(canvas, 0, 0, w, h, 0, 0, state.width, state.height);
+    }
+  };
+}
+
+// ===== Main =====
+async function main() {
+  let renderer = await initWebGPU();
+  let rendererName = 'WebGPU';
+
+  if (!renderer) {
+    renderer = initCanvas2DFallback();
+    rendererName = 'Canvas2D (fallback)';
+  }
+
+  if (!renderer) {
+    document.getElementById('fallback-msg').style.display = 'block';
+    return;
+  }
+
+  document.getElementById('renderer-info').textContent = `Renderer: ${rendererName} · Ray Tracing`;
+
+  let lastTime = performance.now();
+  let frames = 0, fpsTime = 0;
+  const perfEl = document.getElementById('perf');
+
+  function loop(now) {
+    const dt = (now - lastTime) / 1000;
+    lastTime = now;
+
+    state.time += dt;
+    if (state.spinSpeed > 0) {
+      // Gentle camera auto-rotation (optional)
+    }
+
+    resize();
+    renderer.render(dt);
+
+    // FPS counter
+    frames++;
+    fpsTime += dt;
+    if (fpsTime >= 1.0) {
+      perfEl.textContent = `${Math.round(frames / fpsTime)} fps\n${state.width}×${state.height}`;
+      frames = 0;
+      fpsTime = 0;
+    }
+
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+}
+
+main();
+</script>
+</body>
+</html>
